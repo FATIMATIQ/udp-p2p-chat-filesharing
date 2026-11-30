@@ -26,7 +26,8 @@
 // A background worker thread (a) serves chunk requests, (b) verifies and stores incoming chunks,
 // (c) every few hundred ms reconciles reality with the placement: it fetches chunks it should hold
 // but does not (join takeover, re-replication after a crash) and drops chunks it should no longer
-// hold - but only after every new owner has confirmed it holds the chunk (never below R copies).
+// hold - but only after every new owner has confirmed it holds the chunk (never below R copies),
+// (d) slowly re-verifies the chunks on disk ("scrub"); a damaged chunk is dropped and re-fetched.
 #pragma once
 
 #include <algorithm>
@@ -169,6 +170,7 @@ namespace storage {
     struct StorageStats {
         std::atomic<uint64_t> chunks_stored{ 0 }, chunks_dropped{ 0 }, chunks_served{ 0 };
         std::atomic<uint64_t> fetches_started{ 0 }, bad_chunks{ 0 }, nacks_sent{ 0 }, repushes{ 0 };
+        std::atomic<uint64_t> corrupt_found{ 0 };  // chunks found damaged on my disk (dropped and re-fetched)
     };
 
     inline std::string hex64(uint64_t v) {
@@ -182,6 +184,8 @@ namespace storage {
     public:
         // Called (from the worker thread) for every verified CHUNK_DATA; used by the downloader.
         using ChunkFn = std::function<void(uint64_t file, uint32_t idx, const std::vector<uint8_t>& data, uint32_t from_id)>;
+        // Called when a peer answers CHUNK_NACK ("I do not have that chunk"); used by the downloader.
+        using NackFn = std::function<void(uint64_t file, uint32_t idx, uint32_t from_id)>;
 
         Storage(ReliableEndpoint& ep, Membership& ms, std::string dir, StorageConfig cfg = {})
             : ep_(ep), ms_(ms), my_id_(ms.my_id()), dir_(std::move(dir)), cfg_(cfg) {
@@ -194,6 +198,7 @@ namespace storage {
         Storage& operator=(const Storage&) = delete;
 
         void set_chunk_listener(ChunkFn f) { listener_ = std::move(f); }
+        void set_nack_listener(NackFn f) { nack_listener_ = std::move(f); }
         void start() {
             if (running_.exchange(true)) return;
             worker_ = std::thread([this] { run(); });
@@ -580,12 +585,15 @@ namespace storage {
             uint64_t file = r.u64();
             uint32_t idx = r.u32();
             if (!r.good()) return;
-            std::lock_guard<std::mutex> lk(m_);
-            auto it = pending_.find({ file, idx });
-            if (it != pending_.end() && it->second.active && it->second.peer == p.sender_id) {
-                it->second.tried.insert(p.sender_id);
-                it->second.active = false;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                auto it = pending_.find({ file, idx });
+                if (it != pending_.end() && it->second.active && it->second.peer == p.sender_id) {
+                    it->second.tried.insert(p.sender_id);
+                    it->second.active = false;
+                }
             }
+            if (nack_listener_) nack_listener_(file, idx, p.sender_id);
         }
 
         void on_replica_update(const proto::Packet& p) {
@@ -646,6 +654,7 @@ namespace storage {
                 auto now = Clock::now();
                 if (now >= next_rec) {
                     reconcile();
+                    scrub_some(2);  // slowly re-verify the chunks on my disk
                     next_rec = now + ms(cfg_.reconcile_ms);
                 }
                 bool dirty = dirty_.exchange(false);
@@ -664,6 +673,7 @@ namespace storage {
                     ++stats_.chunks_served;
                 }
                 else {
+                    if (have_chunk(t.file, t.idx)) drop_corrupt(t.file, t.idx);  // I thought I had it, but the file is damaged
                     proto::Writer w;
                     w.u64(t.file);
                     w.u32(t.idx);
@@ -700,6 +710,37 @@ namespace storage {
                 dirty_ = true;
             }
             if (!t.is_push && listener_) listener_(t.file, t.idx, t.data, t.from_id);
+        }
+
+        // A chunk I claimed to hold is missing or damaged on disk: forget it. The next reconcile
+        // re-fetches it from another replica, and the next REPLICA_UPDATE stops advertising it.
+        void drop_corrupt(uint64_t file, uint32_t idx) {
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                auto it = mine_.find(file);
+                if (it == mine_.end() || idx >= it->second.size() || !it->second[idx]) return;
+                it->second[idx] = false;
+                dirty_ = true;
+            }
+            ++stats_.corrupt_found;
+            std::error_code ec;
+            fs::remove(chunk_path(file, idx), ec);
+        }
+        // Verify a few of my chunks per call (round robin over everything I hold).
+        void scrub_some(int budget) {
+            for (int k = 0; k < budget; ++k) {
+                if (scrub_list_.empty()) {
+                    std::lock_guard<std::mutex> lk(m_);
+                    for (auto& kv : mine_)
+                        for (uint32_t i = 0; i < kv.second.size(); ++i)
+                            if (kv.second[i]) scrub_list_.push_back({ kv.first, i });
+                    if (scrub_list_.empty()) return;
+                }
+                ChunkKey key = scrub_list_.back();
+                scrub_list_.pop_back();
+                if (!have_chunk(key.first, key.second)) continue;
+                if (!read_chunk(key.first, key.second)) drop_corrupt(key.first, key.second);
+            }
         }
 
         void broadcast_updates(bool bump) {
@@ -858,6 +899,8 @@ namespace storage {
         std::string dir_;
         StorageConfig cfg_;
         ChunkFn listener_;
+        NackFn nack_listener_;
+        std::vector<ChunkKey> scrub_list_;  // worker thread only
         StorageStats stats_;
 
         mutable std::mutex m_;  // guards everything below

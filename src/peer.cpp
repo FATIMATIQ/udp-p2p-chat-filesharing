@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <map>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -36,6 +37,7 @@
 #include <thread>
 
 #include "chat.hpp"
+#include "download.hpp"
 #include "lossy_socket.hpp"
 #include "membership.hpp"
 #include "net.hpp"
@@ -103,6 +105,14 @@ static bool parse_args(int argc, char** argv, Args& a) {
     return true;
 }
 
+// Keeps the console window open after an error so the message can be read
+// (important when the program was started by double-click or from Visual Studio).
+static void wait_for_enter() {
+    std::cout << "\nPress Enter to close this window ..." << std::flush;
+    std::string dummy;
+    std::getline(std::cin, dummy);
+}
+
 static uint32_t random_id(uint16_t port) {
     std::random_device rd;
     uint32_t id = rd();
@@ -141,7 +151,7 @@ static bool generate_file(const std::string& path, size_t bytes, uint64_t seed) 
 
 int main(int argc, char** argv) {
     Args args;
-    if (!parse_args(argc, argv, args)) { usage(); return 1; }
+    if (!parse_args(argc, argv, args)) { usage(); wait_for_enter(); return 1; }
     std::signal(SIGINT, on_sigint);
 #ifdef SIGTERM
     std::signal(SIGTERM, on_sigint);
@@ -162,7 +172,7 @@ int main(int argc, char** argv) {
         else {
             sock.reset(new net::UdpSocket());
         }
-        sock->bind(args.port, true);
+        sock->bind(args.port, false);  // fail loudly if the port is already used by another peer
         sock->enable_broadcast();
         sock->set_recv_buffer(4 * 1024 * 1024);
 
@@ -178,6 +188,7 @@ int main(int argc, char** argv) {
         Membership ms(ep, my_id, args.name, mc);
         Chat chat(ep, ms);
         storage::Storage st(ep, ms, args.store_dir);
+        Downloader dl(st, ms);
 
         ms.set_event_handler([&](PeerEvent e, const PeerInfo& p) {
             const char* what = e == PeerEvent::Joined ? "joined" : e == PeerEvent::Left ? "left" : "CRASHED";
@@ -236,6 +247,8 @@ int main(int argc, char** argv) {
                         "/share <path>         share a file with the group\n"
                         "/files                list shared files and how they are stored\n"
                         "/chunks <n>           which peers hold each chunk of file number n\n"
+                        "/download <n|name>    download file number n (or name) from the group\n"
+                        "                      add 'slow' to slow it down (demo), 'nolocal' to ignore my own chunks\n"
                         "/stats                reliability and storage statistics\n"
                         "/quit                 leave the group and exit");
                 }
@@ -320,6 +333,60 @@ int main(int argc, char** argv) {
                         say(out);
                     }
                 }
+                else if (cmd == "/download") {
+                    std::string what, flag;
+                    is >> what;
+                    bool slow = false, nolocal = false;
+                    while (is >> flag) {
+                        if (flag == "slow") slow = true;
+                        else if (flag == "nolocal") nolocal = true;
+                    }
+                    auto infos = st.file_infos();
+                    std::sort(infos.begin(), infos.end(), [](const storage::FileInfo& a, const storage::FileInfo& b) {
+                        return a.meta.name != b.meta.name ? a.meta.name < b.meta.name : a.meta.id < b.meta.id;
+                        });
+                    const storage::FileInfo* pick = nullptr;
+                    if (!what.empty() && std::all_of(what.begin(), what.end(), ::isdigit)) {
+                        size_t k = static_cast<size_t>(std::atoi(what.c_str()));
+                        if (k >= 1 && k <= infos.size()) pick = &infos[k - 1];
+                    }
+                    else if (!what.empty()) {
+                        for (auto& fi : infos)
+                            if (fi.meta.name == what || storage::hex64(fi.meta.id).rfind(what, 0) == 0) { pick = &fi; break; }
+                    }
+                    if (!pick) { say("usage: /download <file number from /files | file name> [slow] [nolocal]"); continue; }
+                    std::map<uint32_t, std::string> nm;
+                    nm[my_id] = args.name;
+                    for (auto& p : ms.peers()) nm[p.id] = p.name;
+                    DownloadOptions o;
+                    o.out_dir = "downloads/" + args.name;
+                    o.use_local = !nolocal;
+                    o.pace_ms = slow ? 150 : 0;
+                    int last_pct = -10;
+                    o.on_progress = [&](uint32_t d, uint32_t t) {
+                        int pct = static_cast<int>(100ull * d / (t ? t : 1));
+                        if (pct >= last_pct + 10 || d == t) {
+                            last_pct = pct;
+                            say("  downloading " + pick->meta.name + ": " + std::to_string(pct) + "%  (" +
+                                std::to_string(d) + "/" + std::to_string(t) + " chunks)");
+                        }
+                        };
+                    say("Downloading " + pick->meta.name + " (" + human_size(pick->meta.size) + ", " +
+                        std::to_string(pick->meta.nchunks) + " chunks) from several peers ...");
+                    auto r = dl.download(pick->meta.id, o, [](const std::string& m) { say("  ! " + m); });
+                    if (!r.ok) {
+                        say("Download FAILED: " + r.error);
+                    }
+                    else {
+                        std::string out = "Download complete: " + r.path + "  " + human_size(r.bytes) + " in " +
+                            std::to_string(r.seconds).substr(0, 5) + " s  (SHA-256 verified)\n  chunks: " +
+                            std::to_string(r.chunks_local) + " from my own store";
+                        for (auto& kv : r.per_peer) out += ", " + std::to_string(kv.second) + " from " + (nm.count(kv.first) ? nm[kv.first] : "?");
+                        out += "\n  failovers=" + std::to_string(r.failovers) + " retries=" + std::to_string(r.retries) +
+                            " nacks=" + std::to_string(r.nacks);
+                        say(out);
+                    }
+                }
                 else if (cmd == "/stats") {
                     auto& s = ep.stats();
                     std::ostringstream o;
@@ -350,6 +417,11 @@ int main(int argc, char** argv) {
     }
     catch (const std::exception& e) {
         std::cerr << "fatal: " << e.what() << std::endl;
+        std::string msg = e.what();
+        if (msg.find("bind()") != std::string::npos)
+            std::cerr << "Port " << args.port << " is already in use. Another peer.exe is probably still running on it.\n"
+            "Close that window (or use /quit there), or start this peer with a different --port." << std::endl;
+        wait_for_enter();
         return 2;
     }
     return 0;
