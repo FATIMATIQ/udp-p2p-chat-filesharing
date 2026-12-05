@@ -33,3 +33,10 @@ add_executable(test_storage tests/test_storage.cpp)
 target_link_libraries(test_storage common)
 add_executable(test_download tests/test_download.cpp)
 target_link_libraries(test_download common)
+
+# ---- run all automated tests with:  ctest --output-on-failure  ----
+enable_testing()
+foreach(t test_protocol test_net test_reliable test_membership test_chat test_storage test_download)
+  add_test(NAME ${t} COMMAND ${t})
+  set_tests_properties(${t} PROPERTIES TIMEOUT 600)
+endforeach()
